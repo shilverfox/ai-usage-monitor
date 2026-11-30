@@ -81,6 +81,7 @@ struct CodexSwitchResult: Codable {
     var error: String?
     var switchedTo: CodexSlot?
     var verified: Bool?
+    var launched: Bool?
     var restarted: Bool?
     var rolledBack: Bool?
 }
@@ -96,6 +97,8 @@ final class CodexSwitchStore: ObservableObject {
     @Published private(set) var busyLabel: String?
     @Published var lastError: String?
     @Published private(set) var toast: String?
+    /// 非致命警告：账号切成功了，但 Codex 没起来（事实与预期不符，不谎报成成功）
+    @Published private(set) var warning: String?
 
     /// 脚本位置：优先 app bundle（build.sh 拷进去），否则退回源码仓库
     private var scriptPath: String? {
@@ -159,7 +162,13 @@ final class CodexSwitchStore: ObservableObject {
             }
             self.lastError = nil
             let to = res?.switchedTo?.email ?? slot.email ?? slot.label
-            self.flash("已切换到 \(to)，Codex 已重启")
+            // 关键：open 返回 0 不等于进程起来了（实测踩过：文件换对了但 Codex 没启动）。
+            // 只有 launched == false 时如实告警，不报「已重启」。
+            if res?.launched == false {
+                self.warn("账号已切到 \(to)，但 Codex 没有启动起来。点「打开 Codex」补上")
+            } else {
+                self.flash("已切换到 \(to)，Codex 已重启")
+            }
             self.reload()
         }
     }
@@ -200,12 +209,81 @@ final class CodexSwitchStore: ObservableObject {
         }
     }
 
+    /// 只打开 Codex，不退、不换文件（切换后没起来的补救动作）
+    func openCodexApp() {
+        guard !switching else { return }
+        lastError = nil
+        warning = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = Self.launchAndVerify()
+            DispatchQueue.main.async {
+                if ok {
+                    self.flash("已打开 Codex")
+                    self.reload()
+                } else {
+                    self.warn("Codex 还是没起来，手动打开一次 /Applications/ChatGPT.app 试试")
+                }
+            }
+        }
+    }
+
+    /// 用「进程真的出现」判定启动成功：open 返回 0 不代表起来了
+    nonisolated private static func launchAndVerify() -> Bool {
+        if codexRunning() { return true }
+        let attempts: [[String]] = [
+            ["-b", "com.openai.codex"],
+            ["-a", "/Applications/ChatGPT.app"],
+            ["-n", "-b", "com.openai.codex"],   // 强制开新实例，绕过 LaunchServices 的陈旧注册
+        ]
+        for args in attempts {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            p.arguments = args
+            p.standardOutput = Pipe()
+            p.standardError = Pipe()
+            if (try? p.run()) != nil { p.waitUntilExit() }
+            if waitCodex(seconds: 6) { return true }
+        }
+        return false
+    }
+
+    /// 主进程（不是 helper）是否在跑
+    nonisolated private static func codexRunning() -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", "ChatGPT.app/Contents/MacOS/ChatGPT"]
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
+    nonisolated private static func waitCodex(seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if codexRunning() { return true }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        return false
+    }
+
     // MARK: 内部
 
     private func flash(_ msg: String) {
+        warning = nil
         toast = msg
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
             if self?.toast == msg { self?.toast = nil }
+        }
+    }
+
+    /// 橙色提示，停留更久（需要用户动手，不能 4 秒就消失）
+    private func warn(_ msg: String) {
+        toast = nil
+        warning = msg
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            if self?.warning == msg { self?.warning = nil }
         }
     }
 
@@ -215,7 +293,7 @@ final class CodexSwitchStore: ObservableObject {
             lastError = "找不到切换脚本（scripts/codex_account.py）"
             return
         }
-        if markBusy { switching = true; busyLabel = label }
+        if markBusy { switching = true; busyLabel = label; warning = nil }
         DispatchQueue.global(qos: .userInitiated).async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")

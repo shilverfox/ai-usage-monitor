@@ -60,7 +60,8 @@ python3 scripts/codex_account.py switch 32688856  # 切过去（自动退/起 Co
 python3 scripts/codex_account.py restart          # 只重启 Codex
 ```
 
-面板里每个非当前账号行右侧有「切换到 xxx」，卡片底部有「保存当前快照 / 只重启 Codex」。
+面板里每个非当前账号行右侧有「切换到 xxx」，卡片底部只有两个按钮：「保存快照 / 重启」。
+切换后若 Codex 没能自动起来，面板会在橙色告警行右侧就地出现「打开 Codex」补救按钮（平时不占位）。
 
 ### 为什么必须重启 App
 
