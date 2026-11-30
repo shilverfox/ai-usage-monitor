@@ -39,14 +39,18 @@ switch 默认就走这个顺序；--no-restart 仅供调试。
     codex_account.py switch <ref>         # 切到槽位（自动退/起 Codex）；ref 可为 ID 前缀/邮箱前缀/序号
     codex_account.py switch <ref> --json  # 机器可读结果
     codex_account.py restart              # 只重启 Codex
+    codex_account.py relogin <账号ID>      # 在独立 home 重新登录该账号并写入槽位（不碰当前登录）
     codex_account.py status
 
 退出码
 ------
     0 成功    2 无此槽位    3 校验失败已回滚    4 当前未登录
-    5 目标槽位 token 已过期（拒绝切换，需 --force）
+    5 目标槽位会话已失效（需重新登录）
     6 退 App 失败（未改动 auth.json）
     7 切换后启动 App 又被改回（账号不一致）
+    8 找不到 codex 可执行文件
+    9 登录超时/未完成
+   10 登录的账号与目标不一致（未写入槽位）
 """
 
 import argparse
@@ -57,6 +61,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -73,6 +78,14 @@ LOCK_PATH = os.path.join(CODEX_HOME, "auth.json.lock")
 SLOT_DIR = os.path.expanduser("~/.config/usagemonitor/codex-accounts")
 BACKUP_KEEP = 3
 APP_BUNDLE_ID = "com.openai.codex"
+
+# 重新登录用的独立家目录根：每个账号一个子目录，登录完即删。
+# 关键点：它必须与 ~/.codex 完全分离，否则「登录新号」会顶掉当前登录的号。
+RELOGIN_ROOT = os.path.expanduser("~/.config/usagemonitor/codex-relogin")
+CODEX_BIN_CANDIDATES = [
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+]
 
 
 # ------------------------------------------------------------------ 基础
@@ -184,6 +197,7 @@ def load_slots() -> List[Dict[str, Any]]:
             "plan": ident["plan"],
             "loginOwnerId": ident.get("loginOwnerId"),
             "lastRefresh": ident.get("lastRefresh"),
+            "idTokenExp": ident.get("idTokenExp"),
             "savedAt": saved_at,
             "isCurrent": ident["accountId"] == cur_id,
             "path": path,
@@ -442,6 +456,142 @@ def _ensure_target_fresh(target: Dict[str, Any], as_json: bool):
     return fresh, None
 
 
+def codex_binary() -> Optional[str]:
+    """定位 codex 可执行文件：环境变量 > 应用包内 > PATH。"""
+    env = os.environ.get("CODEX_BIN")
+    if env and os.path.exists(env):
+        return env
+    for c in CODEX_BIN_CANDIDATES:
+        if os.path.exists(c):
+            return c
+    return shutil.which("codex")
+
+
+def cmd_relogin(account_id: str, email: Optional[str], as_json: bool,
+                timeout: float = 180.0) -> int:
+    """在独立 CODEX_HOME 里跑一次 codex login，成功后写入该账号的槽位。
+
+    为什么不在 ~/.codex 里登录：Codex 只有一个「当前登录位」，登新的必须登出旧的，
+    而退出登录会让服务端撤销旧账号的 session（实测 refresh_token_invalidated），
+    等于拿一个号换另一个号。独立 home 相当于另开一个登录窗口，当前账号完全不受影响。
+
+    登录完只把 auth.json 拷进槽位，临时 home 立即删除。
+    """
+    def fail(code: str, msg: str, exit_code: int,
+             extra: Optional[Dict[str, Any]] = None) -> int:
+        payload: Dict[str, Any] = {"ok": False, "code": code, "error": msg}
+        if extra:
+            payload.update(extra)
+        # 一律写 stderr：App 侧只在退出码非 0 时读 stderr（成功才读 stdout）
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(msg, file=sys.stderr)
+        return exit_code
+
+    cx = codex_binary()
+    if not cx:
+        return fail("no_codex", "找不到 codex 可执行文件（可用环境变量 CODEX_BIN 指定）", 8)
+    if not account_id:
+        return fail("bad_argument", "缺少账号 ID", 2)
+
+    os.makedirs(RELOGIN_ROOT, mode=0o700, exist_ok=True)
+    home = os.path.join(RELOGIN_ROOT, account_id)
+    shutil.rmtree(home, ignore_errors=True)          # 每次登录都从干净 home 开始
+    os.makedirs(home, mode=0o700, exist_ok=True)
+
+    env = dict(os.environ)
+    env["CODEX_HOME"] = home                          # 关键：与 ~/.codex 完全隔离
+    env.pop("OPENAI_API_KEY", None)                   # 避免 API key 模式顶掉浏览器授权
+    env.pop("CODEX_ACCESS_TOKEN", None)
+
+    try:
+        proc = subprocess.Popen([cx, "login"], env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1)
+    except OSError as e:
+        return fail("spawn_failed", "启动登录进程失败：%s" % e, 8)
+
+    lines: List[str] = []
+
+    def pump() -> None:
+        try:
+            for line in proc.stdout:                  # type: ignore[union-attr]
+                lines.append(line.rstrip())
+                del lines[:-12]                       # 只留最后 12 行
+        except Exception:
+            pass
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    target_auth = os.path.join(home, "auth.json")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(target_auth) and os.path.getsize(target_auth) > 0:
+            break
+        if proc.poll() is not None:                   # 进程已退出
+            time.sleep(0.3)                           # 给落盘留一点时间
+            break
+        time.sleep(0.4)
+
+    timed_out = proc.poll() is None
+    if timed_out:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    auth = _read_json(target_auth) if os.path.exists(target_auth) else None
+    got = identity(auth)
+
+    if not got:
+        tail = [l for l in lines if l.strip()][-6:]
+        url = next((l.strip() for l in lines if "https://auth.openai.com/" in l), None)
+        msg = ("登录未完成（%d 秒内没拿到凭证）。" % int(timeout)) if timed_out \
+            else "登录进程提前退出，没有拿到凭证。"
+        if url:
+            msg += "\n可手动在浏览器打开授权页后重试：\n%s" % url
+        elif tail:
+            msg += "\n最后输出：\n" + "\n".join(tail)
+        shutil.rmtree(home, ignore_errors=True)
+        return fail("login_incomplete", msg, 9, {"authUrl": url} if url else None)
+
+    if got["accountId"] != account_id:
+        msg = ("浏览器里登录的是 %s（…%s），不是目标账号 %s，未写入槽位。\n"
+               "请重新点击「重新登录」，并在授权页切换到正确账号。"
+               % (got.get("email") or "?", got["accountId"][-6:], email or account_id))
+        shutil.rmtree(home, ignore_errors=True)
+        return fail("account_mismatch", msg, 10,
+                    {"gotAccount": {k: got.get(k) for k in ("accountId", "email", "plan")}})
+
+    path = slot_path(account_id)
+    try:
+        _write_private(path, auth)
+    except OSError as e:
+        return fail("write_failed", "写入槽位失败：%s" % e, 9)
+
+    shutil.rmtree(home, ignore_errors=True)           # 登录态已拷进槽位，临时 home 不留
+
+    payload = {
+        "ok": True,
+        "account": {
+            "accountId": got["accountId"],
+            "email": got.get("email"),
+            "plan": got.get("plan"),
+            "path": path,
+            "savedAt": datetime.fromtimestamp(
+                os.path.getmtime(path)).isoformat(timespec="seconds"),
+        },
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print("已重新登录 %s，槽位已更新：%s"
+              % (got.get("email") or account_id, os.path.basename(path)))
+    return 0
+
+
 def cmd_switch(ref: str, as_json: bool, do_restart: bool, force: bool) -> int:
     target = _resolve_ref(ref)
     if not target:
@@ -626,6 +776,14 @@ def main() -> int:
     p_st = sub.add_parser("status", help="打印当前身份")
     p_st.add_argument("--json", action="store_true")
 
+    p_rl = sub.add_parser("relogin",
+                          help="在独立 home 重新登录某账号并写入槽位（不影响当前登录）")
+    p_rl.add_argument("account", help="目标账号 ID（槽位文件名去掉 .json）")
+    p_rl.add_argument("--email", help="仅用于提示信息")
+    p_rl.add_argument("--json", action="store_true")
+    p_rl.add_argument("--timeout", type=float, default=180.0,
+                      help="等待浏览器授权的秒数，默认 180")
+
     args = ap.parse_args()
     if args.cmd == "list":
         return cmd_list(args.json)
@@ -638,6 +796,8 @@ def main() -> int:
         return 0
     if args.cmd == "switch":
         return cmd_switch(args.ref, args.json, not args.no_restart, args.force)
+    if args.cmd == "relogin":
+        return cmd_relogin(args.account, args.email, args.json, args.timeout)
     if args.cmd == "restart":
         q = quit_app()
         ok = bool(q.get("quit")) and launch_app()

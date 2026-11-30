@@ -22,6 +22,7 @@ struct CodexSlot: Codable, Identifiable, Equatable {
     var plan: String?
     var savedAt: String?
     var lastRefresh: String?
+    var idTokenExp: Int?
     var isCurrent: Bool
     var path: String?
 
@@ -34,6 +35,36 @@ struct CodexSlot: Codable, Identifiable, Equatable {
         guard let s = savedAt else { return nil }
         return SubDate.parseTimestamp(s)
     }
+
+    /// access_token 是否已过期。纯本地判断，不发网络请求
+    /// （主动探测会消耗并轮换 refresh_token，有把好号测坏的风险）
+    var isExpired: Bool {
+        guard let e = idTokenExp else { return false }
+        return Double(e) < Date().timeIntervalSince1970
+    }
+
+    var expiryLabel: String? {
+        guard let e = idTokenExp else { return nil }
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: Double(e)))
+    }
+}
+
+struct CodexReloginAccount: Codable {
+    var accountId: String?
+    var email: String?
+    var plan: String?
+    var path: String?
+    var savedAt: String?
+}
+
+struct CodexReloginResult: Codable {
+    var ok: Bool?
+    var code: String?
+    var error: String?
+    var authUrl: String?
+    var account: CodexReloginAccount?
 }
 
 struct CodexSlotsPayload: Codable {
@@ -129,6 +160,25 @@ final class CodexSwitchStore: ObservableObject {
             self.lastError = nil
             let to = res?.switchedTo?.email ?? slot.email ?? slot.label
             self.flash("已切换到 \(to)，Codex 已重启")
+            self.reload()
+        }
+    }
+
+    // MARK: 重新登录
+
+    /// 在独立目录里重新授权该账号：不碰 ~/.codex，当前登录的号完全不受影响。
+    /// 脚本会等他在浏览器里授权（默认最长 180 秒）。
+    func relogin(_ slot: CodexSlot) {
+        guard !switching else { return }
+        run(["relogin", slot.accountId, "--email", slot.email ?? "", "--json"],
+            markBusy: true, label: "等待浏览器授权") { _, err in
+            if let err {
+                self.lastError = err
+                return
+            }
+            self.lastError = nil
+            let who = slot.email ?? slot.label
+            self.flash("已重新登录 \(who)，现在可以切换了")
             self.reload()
         }
     }

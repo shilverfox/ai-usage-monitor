@@ -742,6 +742,28 @@ struct ContentView: View {
                         .disabled(switcher.switching)
                 }
 
+                // 每个快照的有效性 + 自助重新登录（不需要命令行）
+                ForEach(switcher.slots) { slot in
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(slot.isExpired ? Color.orange : Color.green)
+                            .frame(width: 6, height: 6)
+                        Text(slot.label)
+                            .font(.caption2.weight(slot.isCurrent ? .semibold : .regular))
+                            .foregroundStyle(slot.isCurrent ? AnyShapeStyle(.primary)
+                                                            : AnyShapeStyle(.secondary))
+                        Text(slotStateText(slot))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button("重新登录") { switcher.relogin(slot) }
+                            .controlSize(.mini)
+                            .disabled(switcher.switching)
+                            .help("在独立目录里重新授权该账号（浏览器点一次），不影响当前登录的号")
+                    }
+                }
+
                 if let e = switcher.lastError {
                     Text(e)
                         .font(.caption2).foregroundStyle(.red)
@@ -754,7 +776,7 @@ struct ContentView: View {
                         .font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("点上方账号右侧的「切换到 xxx」即可换号：先退出 Codex、换文件、再启动它（约 5 秒）。Codex 只在启动时读 auth.json，不重启不生效")
+                    Text("点账号右侧的「切换到 xxx」即可换号：先退出 Codex、换文件、再启动它（约 5 秒）。Codex 只在启动时读 auth.json，不重启不生效")
                         .font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -771,6 +793,18 @@ struct ContentView: View {
                     .strokeBorder(Color.teal.opacity(0.32), lineWidth: 1)
             )
         }
+    }
+
+    /// 快照状态文案（只看本地 id_token 过期时间，不发网络请求）
+    /// 过期 ≠ 失效：refresh_token 还能换新，切换时脚本会自动续期
+    private func slotStateText(_ slot: CodexSlot) -> String {
+        if slot.isExpired {
+            return slot.isCurrent ? "当前 · 待续期" : "待续期（切过去自动续）"
+        }
+        if let e = slot.expiryLabel {
+            return slot.isCurrent ? "当前 · 有效至 \(e)" : "有效至 \(e)"
+        }
+        return slot.isCurrent ? "当前" : "已存快照"
     }
 }
 

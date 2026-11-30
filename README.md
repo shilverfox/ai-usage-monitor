@@ -88,6 +88,35 @@ python3 scripts/codex_account.py restart          # 只重启 Codex
    **一个字节都不动**，并提示该号需要重新登录。`--force` 可跳过续期强行切换，仅供排障。
 3. **不要在同一个 `CODEX_HOME` 里并行两个账号。** 那是同一份 auth.json，会互相覆盖。
 
+### 快照失效了怎么办
+
+面板的「账号切换」区块里，每个账号右侧都有「**重新登录**」。点它会在独立目录
+`~/.config/usagemonitor/codex-relogin/<账号ID>` 里跑一次 `codex login`：
+
+- **不碰 `~/.codex`**，当前正在用的账号完全不受影响
+- 浏览器授权完成后自动校验身份；登成了别的号会拒绝写入并提示重试
+- 成功即写入槽位、删掉临时目录，按钮当场可用
+
+⚠️ 为什么不能在 Codex 里「退出登录」再登：登出会让**服务端撤销该账号的 session**
+（实测 `refresh_token_invalidated`：「Your session has ended」），等于拿一个号换另一个号，
+越换越少。这条是 2026-11-30 两个号先后失效的直接原因。
+
+状态点的含义（只看本地 `id_token` 过期时间，**不发网络请求**，避免探测本身消耗 token）：
+
+| 点 | 含义 | 要不要处理 |
+|---|---|---|
+| 🟢 有效至 HH:MM | access_token 还有效 | 不用 |
+| 🟡 待续期 | access_token 过期，但切换时脚本会自动续 | 不用 |
+| 🔴 报错「会话已结束」 | refresh_token 也被撤销 | 点「重新登录」 |
+
+命令行等价物（平时不需要）：
+
+```bash
+python3 scripts/codex_account.py relogin <账号ID>          # 独立目录重新授权
+python3 scripts/codex_account.py relogin <账号ID> --json   # 机器可读结果
+```
+
+
 Codex 侧并发是安全的：它的 `persist_tokens` 写回前会比对账号与 token，不符报
 `Account credentials changed during refresh.`，不会在刷新过程中把刚换进去的文件冲掉。
 
