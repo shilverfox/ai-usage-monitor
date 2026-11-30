@@ -34,9 +34,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-# 订阅抓取脚本随包分发，Bundle.main.path(forResource:) 才找得到
+# 抓取/切换脚本随包分发，Bundle.main.path(forResource:) 才找得到
 mkdir -p "$APP/Contents/Resources"
 cp scripts/fetch_google_subscription.py "$APP/Contents/Resources/"
+cp scripts/codex_account.py "$APP/Contents/Resources/"
 
 codesign --force --sign - "$APP" >/dev/null
 echo "Built $APP"

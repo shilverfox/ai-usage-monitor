@@ -47,6 +47,54 @@ macOS 菜单栏常驻的 AI 编码助手用量监控：一屏看到 Claude Code 
 
 Codex 侧**不走 API、只读日志**，因此额度新鲜度取决于最后一次运行 `codex` 的时间——界面上会标注「观测于 X 前」。这是刻意的取舍：不替你发请求，就不会有额外限流风险。
 
+## 多账号快速切换（Codex）
+
+Codex 只有一个 `~/.codex/auth.json`，换账号＝覆盖这个文件。每次走「登出 + 浏览器授权」要 2–3 分钟，
+`scripts/codex_account.py` 把它变成一次文件替换：每个账号的 `auth.json` 存成快照放在
+`~/.config/usagemonitor/codex-accounts/`（目录 0700、文件 0600）。
+
+```bash
+python3 scripts/codex_account.py list             # 当前账号 + 所有快照
+python3 scripts/codex_account.py save             # 把当前登录存成快照
+python3 scripts/codex_account.py switch 32688856  # 切过去（自动退/起 Codex，约 5 秒）
+python3 scripts/codex_account.py restart          # 只重启 Codex
+```
+
+面板里每个非当前账号行右侧有「切换到 xxx」，卡片底部有「保存当前快照 / 只重启 Codex」。
+
+### 为什么必须重启 App
+
+实测（2026-11-30）：Codex 只在**启动时**读 `auth.json`，运行期间不热读；反过来它的 `app-server`
+在内存里持有当前账号，会周期性把这份账号**写回** `auth.json`。所以只要它活着，换进去的文件
+一分钟内就被覆盖回去——面板显示新账号、Codex 里还是旧账号。唯一可行的顺序是：
+
+```
+退出 Codex → 等主进程真的消失 → 回写当前快照 → 原子替换 → 校验 → 启动 Codex
+```
+
+`switch` 默认就走这个顺序（`--no-restart` 仅供调试，会被 App 写回）。App 退不掉时脚本以
+退出码 6 中止，**不会**留下半个切换。
+
+### 三条必须守住的约束
+
+1. **切走前先把当前 auth.json 回写进它自己的快照。** OpenAI 的 `refresh_token` 单次使用、
+   用后轮换，复用旧值会返回 `refresh_token_reused`，整条 token 链作废、只能重新授权。
+   账号不活跃时不会轮换，所以「离开那一刻回写」就够了。
+2. **快照的 `access_token` 过期要先续期再切，不能拿旧快照硬切。** 2026-11-30 真实踩过：
+   某号的快照存于 15:37，但该号在 15:41 才登出，中间 token 已轮换；把旧快照装回去触发刷新，
+   服务端判定「复用旧 token」→ 整链撤销、该号必须重登。
+   脚本现在的做法是**切换前主动续期**：用目标快照的 `refresh_token` 换一枚新 `access_token`，
+   成功就立刻写回快照再切（这样即使快照放了几小时也不会失效）；换失败（会话已被撤销）就中止，
+   **一个字节都不动**，并提示该号需要重新登录。`--force` 可跳过续期强行切换，仅供排障。
+3. **不要在同一个 `CODEX_HOME` 里并行两个账号。** 那是同一份 auth.json，会互相覆盖。
+
+Codex 侧并发是安全的：它的 `persist_tokens` 写回前会比对账号与 token，不符报
+`Account credentials changed during refresh.`，不会在刷新过程中把刚换进去的文件冲掉。
+
+顺带一条隔离手段：`CODEX_HOME` 会重定向整个家目录（认证、配置、会话），
+`CODEX_HOME=/tmp/x codex login status` → `Not logged in` 可验证。想要两个账号**同时在线**，
+就让桌面端用默认 `~/.codex`、终端用 `CODEX_HOME=~/.codex-b`，两边互不干扰。
+
 ## 构建
 
 要求 macOS 14+、Xcode 命令行工具。**零第三方依赖**，不需要 Xcode 工程或 SwiftPM：

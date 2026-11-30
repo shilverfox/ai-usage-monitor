@@ -444,6 +444,9 @@ struct QuotaSection: View {
 /// 单个 Codex 账号：身份行 + （当前账号才有的）节奏提示 + 自己的额度行 + 自己的 token 用量
 struct CodexAccountBlock: View {
     let account: CodexAccountView
+    /// 该账号的 auth.json 快照（有才能一键切换）
+    var slot: CodexSlot? = nil
+    var switcher: CodexSwitchStore? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -478,8 +481,30 @@ struct CodexAccountBlock: View {
             ForEach(account.windows.indices, id: \.self) { i in
                 QuotaRow(title: account.windows[i].0, window: account.windows[i].1)
             }
-            Text("该账号 token：今日 \(fmt(account.summary.today)) · 近 7 天 \(fmt(account.summary.week))")
-                .font(.caption2).foregroundStyle(.tertiary)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("该账号 token：今日 \(fmt(account.summary.today)) · 近 7 天 \(fmt(account.summary.week))")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                if !account.isCurrent {
+                    if let switcher, let slot {
+                        Button {
+                            switcher.switchTo(slot)
+                        } label: {
+                            Label("切换到 \(slot.label)", systemImage: "arrow.left.arrow.right")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.teal)
+                        .controlSize(.small)
+                        .disabled(switcher.switching)
+                        .help("先退出 Codex → 换 auth.json → 再启动 Codex（约 5 秒）。Codex 不热读 auth.json，必须重启才生效")
+                    } else {
+                        Text("无快照").font(.caption2).foregroundStyle(.tertiary)
+                            .help("先切到该账号登录一次，再点下方「保存当前快照」")
+                    }
+                }
+            }
         }
         .padding(.vertical, 2)
     }
@@ -625,6 +650,7 @@ func codexFolded(_ store: UsageStore) -> String {
 struct ContentView: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var subs: SubscriptionStore
+    @ObservedObject var switcher: CodexSwitchStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -656,7 +682,9 @@ struct ContentView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
                         ForEach(store.codexAccounts) { acc in
-                            CodexAccountBlock(account: acc)
+                            CodexAccountBlock(account: acc,
+                                              slot: switcher.slots.first { $0.accountId == acc.id },
+                                              switcher: switcher)
                             if acc.id != store.codexAccounts.last?.id {
                                 Divider().padding(.vertical, 2)
                             }
@@ -664,6 +692,7 @@ struct ContentView: View {
                         Text("额度按账号分开统计：各自取 Codex 日志里最新一次观测，切换账号不会覆盖另一个")
                             .font(.caption2).foregroundStyle(.tertiary)
                             .fixedSize(horizontal: false, vertical: true)
+                        codexSwitchFooter
                         if store.codexUnattributed > 0 {
                             Text("另有 \(store.codexUnattributed) 条早期观测（合计 \(fmt(store.codexUnattributedTokens)) token）无法归属到账号：旧版日志没写账号字段，且早于本机记录的登录时间线，未计入上方")
                                 .font(.caption2).foregroundStyle(.tertiary)
@@ -683,6 +712,65 @@ struct ContentView: View {
         }
         .padding(12)
         .frame(width: 440)
+        .onAppear { switcher.reload() }
+    }
+
+    /// Codex 卡片底部的账号切换区：独立色块，和只读数据明显区分开
+    @ViewBuilder private var codexSwitchFooter: some View {
+        if switcher.available {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.teal)
+                    Text("账号切换")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.teal)
+                    Text("已存快照 \(switcher.slots.count) 个")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if switcher.switching {
+                        Text((switcher.busyLabel ?? "处理中") + "…")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 6)
+                    Button("保存当前快照") { switcher.snapshotCurrent() }
+                        .controlSize(.small)
+                        .disabled(switcher.switching)
+                    Button("只重启 Codex") { switcher.restartCodexApp() }
+                        .controlSize(.small)
+                        .disabled(switcher.switching)
+                }
+
+                if let e = switcher.lastError {
+                    Text(e)
+                        .font(.caption2).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let t = switcher.toast {
+                    Text(t).font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if switcher.slots.count < 2 {
+                    Text("只有一个快照。切到另一个账号登录一次，回来点「保存当前快照」，之后两个号即可一键互切")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("点上方账号右侧的「切换到 xxx」即可换号：先退出 Codex、换文件、再启动它（约 5 秒）。Codex 只在启动时读 auth.json，不重启不生效")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.teal.opacity(0.12))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.teal.opacity(0.32), lineWidth: 1)
+            )
+        }
     }
 }
 
@@ -928,10 +1016,11 @@ struct SubscriptionCard: View {
 struct UsageMonitorApp: App {
     @StateObject private var store = UsageStore()
     @StateObject private var subs = SubscriptionStore()
+    @StateObject private var switcher = CodexSwitchStore()
 
     var body: some Scene {
         MenuBarExtra {
-            ContentView(store: store, subs: subs)
+            ContentView(store: store, subs: subs, switcher: switcher)
         } label: {
             Text(store.menuTitle + subs.menuSuffix).monospacedDigit()
         }
