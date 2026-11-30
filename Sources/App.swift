@@ -501,7 +501,7 @@ struct CodexAccountBlock: View {
                         .help("先退出 Codex → 换 auth.json → 再启动 Codex（约 5 秒）。Codex 不热读 auth.json，必须重启才生效")
                     } else {
                         Text("无快照").font(.caption2).foregroundStyle(.tertiary)
-                            .help("先切到该账号登录一次，再点下方「保存快照」")
+                            .help("先切到该账号登录一次，面板会自动把它记成快照")
                     }
                 }
             }
@@ -734,14 +734,6 @@ struct ContentView: View {
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 6)
-                    Button("保存快照") { switcher.snapshotCurrent() }
-                        .controlSize(.small)
-                        .disabled(switcher.switching)
-                        .help("把当前登录的账号存成快照（手动登录后点一次）")
-                    Button("重启") { switcher.restartCodexApp() }
-                        .controlSize(.small)
-                        .disabled(switcher.switching)
-                        .help("只重启 Codex（不换账号）：退出 → 等进程消失 → 再启动")
                 }
 
                 // 每个快照的有效性 + 自助重新登录（不需要命令行）
@@ -786,7 +778,7 @@ struct ContentView: View {
                     Text(t).font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if switcher.slots.count < 2 {
-                    Text("只有一个快照。切到另一个账号登录一次，回来点「保存快照」，之后两个号即可一键互切")
+                    Text("只有一个快照。切到另一个账号登录一次即可——面板会自动记录，之后两个号一键互切")
                         .font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {

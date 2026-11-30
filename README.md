@@ -60,8 +60,14 @@ python3 scripts/codex_account.py switch 32688856  # 切过去（自动退/起 Co
 python3 scripts/codex_account.py restart          # 只重启 Codex
 ```
 
-面板里每个非当前账号行右侧有「切换到 xxx」，卡片底部只有两个按钮：「保存快照 / 重启」。
+面板里每个非当前账号行右侧有「切换到 xxx」，卡片底部没有按钮——**快照全自动维护**：
+面板每次刷新都会比对 `auth.json` 的 `last_refresh` 与槽位记录，不一致就静默回写，没有该账号的槽位就自动新建。
+（只写 `~/.config/usagemonitor/codex-accounts/`，不碰 `auth.json`。这样能避免槽位里留着被轮换掉的
+旧 `refresh_token`——切过去会触发 `refresh_token_reused`，把整条链撤销。）
+
 切换后若 Codex 没能自动起来，面板会在橙色告警行右侧就地出现「打开 Codex」补救按钮（平时不占位）。
+（面板不提供「只重启 Codex」：它和在 Codex 里退出再打开等价，且无法校验；需要时用
+`python3 scripts/codex_account.py restart`。）
 
 ### 为什么必须重启 App
 

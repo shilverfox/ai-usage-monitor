@@ -100,6 +100,9 @@ final class CodexSwitchStore: ObservableObject {
     /// 非致命警告：账号切成功了，但 Codex 没起来（事实与预期不符，不谎报成成功）
     @Published private(set) var warning: String?
 
+    /// 自动回写快照进行中（防止 reload → save → reload 递归）
+    private var autoSyncing = false
+
     /// 脚本位置：优先 app bundle（build.sh 拷进去），否则退回源码仓库
     private var scriptPath: String? {
         if let bundled = Bundle.main.path(forResource: "codex_account", ofType: "py") {
@@ -128,16 +131,33 @@ final class CodexSwitchStore: ObservableObject {
             self.currentId = decoded.current?.accountId
             self.currentEmail = decoded.current?.email
             self.lastError = nil
+            self.autoSyncCurrent(decoded)
         }
     }
 
-    /// 把当前登录的账号存成槽位（第一次用、或手动登录后刷新快照时调）
-    func snapshotCurrent() {
-        run(["save", "--json"], markBusy: true, label: "保存快照") { data, err in
-            if let err { self.lastError = err; return }
-            self.lastError = nil
-            self.flash("已保存当前账号快照")
-            self.reload()
+    /// 自动维护快照，不需要用户点按钮。
+    ///
+    /// 为什么必须自动：refresh_token 是一次性、用后轮换的。槽位里若留着旧值，
+    /// 下次切过去会被服务端判为 refresh_token_reused，把整条链撤销（A 号就是这样废的）。
+    /// 所以只要 auth.json 的 last_refresh 与槽位记录不一致，就静默回写。
+    /// 只写 ~/.config/usagemonitor/codex-accounts/，不碰 auth.json。
+    private func autoSyncCurrent(_ p: CodexSlotsPayload) {
+        guard let cur = p.current, !autoSyncing, !switching else { return }
+        let slot = (p.slots ?? []).first { $0.accountId == cur.accountId }
+        let isNew = (slot == nil)
+        let stale: Bool = {
+            guard let slot else { return true }
+            guard let a = cur.lastRefresh, let b = slot.lastRefresh else { return false }
+            return a != b
+        }()
+        guard stale else { return }
+
+        autoSyncing = true
+        run(["save", "--json"], markBusy: false) { _, err in
+            self.autoSyncing = false
+            guard err == nil else { return }        // 自动同步失败不打扰用户，下次刷新再试
+            if isNew { self.flash("已自动记录账号：\(cur.email ?? cur.accountId)") }
+            self.reload()                            // 回写后 lastRefresh 一致，不会再次触发
         }
     }
 
@@ -189,23 +209,6 @@ final class CodexSwitchStore: ObservableObject {
             let who = slot.email ?? slot.label
             self.flash("已重新登录 \(who)，现在可以切换了")
             self.reload()
-        }
-    }
-
-    /// 切完重启桌面 App（Codex 是否热读 auth.json 未经验证，重启最稳）
-    func restartCodexApp() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", "quit app id \"com.openai.codex\""]
-            try? p.run()
-            p.waitUntilExit()
-            Thread.sleep(forTimeInterval: 0.8)
-            let open = Process()
-            open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            open.arguments = ["-b", "com.openai.codex"]
-            try? open.run()
-            open.waitUntilExit()
         }
     }
 
